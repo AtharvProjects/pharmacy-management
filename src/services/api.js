@@ -1,0 +1,100 @@
+const API = 'http://localhost:3001/api';
+
+async function request(path, options = {}) {
+  const res = await fetch(`${API}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...options.headers },
+    ...options,
+  });
+  
+  const contentType = res.headers.get('content-type');
+  let data;
+  if (contentType && contentType.includes('application/json')) {
+    data = await res.json();
+  } else {
+    const text = await res.text();
+    data = { error: text || res.statusText };
+  }
+
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+export const api = {
+  // Settings
+  getSettings: () => request('/settings'),
+  updateSettings: (data) => request('/settings', { method: 'PUT', body: JSON.stringify(data) }),
+
+  // Medicines
+  getMedicines: (search = '') => request(`/medicines?search=${encodeURIComponent(search)}`),
+  getMedicine: (id) => request(`/medicines/${id}`),
+    createMedicine: (data) => request('/medicines', { method: 'POST', body: JSON.stringify(data) }),
+    updateMedicine: (id, data) => request(`/medicines/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    deleteMedicine: (id) => request(`/medicines/${id}`, { method: 'DELETE' }),
+  
+    // Batches
+    getBatches: (params = {}) => {
+      const q = new URLSearchParams(params).toString();
+      return request(`/batches?${q}`);
+    },
+    createBatch: (data) => request('/batches', { method: 'POST', body: JSON.stringify(data) }),
+    updateBatch: (id, data) => request(`/batches/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    deleteBatch: (id) => request(`/batches/${id}`, { method: 'DELETE' }),
+  
+    // Customers
+    getCustomers: (search = '') => request(`/customers?search=${encodeURIComponent(search)}`),
+    getCustomer: (id) => request(`/customers/${id}`),
+    createCustomer: (data) => request('/customers', { method: 'POST', body: JSON.stringify(data) }),
+    updateCustomer: (id, data) => request(`/customers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    deleteCustomer: (id) => request(`/customers/${id}`, { method: 'DELETE' }),
+    payCredit: (id, amount) => request(`/customers/${id}/pay-credit`, { method: 'POST', body: JSON.stringify({ amount }) }),
+  
+    // Doctors
+    getDoctors: (search = '') => request(`/doctors?search=${encodeURIComponent(search)}`),
+    createDoctor: (data) => request('/doctors', { method: 'POST', body: JSON.stringify(data) }),
+    updateDoctor: (id, data) => request(`/doctors/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    deleteDoctor: (id) => request(`/doctors/${id}`, { method: 'DELETE' }),
+  
+    // Suppliers
+    getSuppliers: (search = '') => request(`/suppliers?search=${encodeURIComponent(search)}`),
+    createSupplier: (data) => request('/suppliers', { method: 'POST', body: JSON.stringify(data) }),
+    updateSupplier: (id, data) => request(`/suppliers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    deleteSupplier: (id) => request(`/suppliers/${id}`, { method: 'DELETE' }),
+
+
+  // Invoices
+  getInvoices: (params = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request(`/invoices?${q}`);
+  },
+  getInvoice: (id) => request(`/invoices/${id}`),
+  createInvoice: (data) => request('/invoices', { method: 'POST', body: JSON.stringify(data) }),
+
+  // Purchases
+  getPurchases: () => request('/purchases'),
+  getPurchase: (id) => request(`/purchases/${id}`),
+  createPurchase: (data) => request('/purchases', { method: 'POST', body: JSON.stringify(data) }),
+
+  // Dashboard
+  getDashboard: () => request('/dashboard'),
+
+  // Reports
+  getSalesReport: (params = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request(`/reports/sales?${q}`);
+  },
+  getProfitReport: (params = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request(`/reports/profit?${q}`);
+  },
+  getOutstandingReport: () => request('/reports/outstanding'),
+  getDailyChart: () => request('/reports/daily-chart'),
+
+  // Generic
+  get: (url, params) => {
+    const q = params ? `?${new URLSearchParams(params).toString()}` : '';
+    return request(`${url}${q}`);
+  },
+  post: (url, data) => request(url, { method: 'POST', body: JSON.stringify(data) }),
+  put: (url, data) => request(url, { method: 'PUT', body: JSON.stringify(data) }),
+  delete: (url) => request(url, { method: 'DELETE' }),
+};

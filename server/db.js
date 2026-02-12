@@ -1,0 +1,169 @@
+const Database = require('better-sqlite3');
+const path = require('path');
+const fs = require('fs');
+
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'pharmacy.db');
+
+// Ensure data directory exists
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+
+const db = new Database(DB_PATH);
+
+// Enable WAL mode for better performance
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+// Create all tables
+db.exec(`
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS medicines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand_name TEXT NOT NULL,
+    generic_name TEXT DEFAULT '',
+    company_name TEXT DEFAULT '',
+    drug_group TEXT DEFAULT '',
+    unit_category TEXT DEFAULT 'Tablet',
+    hsn_code TEXT DEFAULT '',
+    gst_percent REAL DEFAULT 12,
+    schedule TEXT DEFAULT '',
+    is_active INTEGER DEFAULT 1,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS suppliers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    phone TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    gst_number TEXT DEFAULT '',
+    dl_number TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    medicine_id INTEGER NOT NULL,
+    batch_number TEXT NOT NULL,
+    mfg_date TEXT,
+    expiry_date TEXT NOT NULL,
+    purchase_rate REAL NOT NULL DEFAULT 0,
+    selling_rate REAL NOT NULL DEFAULT 0,
+    mrp REAL NOT NULL DEFAULT 0,
+    quantity INTEGER NOT NULL DEFAULT 0,
+    supplier_id INTEGER,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    FOREIGN KEY (medicine_id) REFERENCES medicines(id),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    phone TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    credit_balance REAL DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS doctors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    hospital TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    specialization TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_number TEXT NOT NULL UNIQUE,
+    customer_id INTEGER,
+    doctor_id INTEGER,
+    subtotal REAL NOT NULL DEFAULT 0,
+    discount_amount REAL DEFAULT 0,
+    gst_amount REAL DEFAULT 0,
+    total_amount REAL NOT NULL DEFAULT 0,
+    payment_mode TEXT DEFAULT 'Cash',
+    amount_paid REAL DEFAULT 0,
+    credit_amount REAL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    FOREIGN KEY (customer_id) REFERENCES customers(id),
+    FOREIGN KEY (doctor_id) REFERENCES doctors(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS invoice_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_id INTEGER NOT NULL,
+    medicine_id INTEGER NOT NULL,
+    batch_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    unit_price REAL NOT NULL,
+    mrp REAL NOT NULL,
+    discount_percent REAL DEFAULT 0,
+    gst_percent REAL DEFAULT 12,
+    gst_amount REAL DEFAULT 0,
+    total REAL NOT NULL,
+    FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE,
+    FOREIGN KEY (medicine_id) REFERENCES medicines(id),
+    FOREIGN KEY (batch_id) REFERENCES batches(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS purchases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    supplier_id INTEGER NOT NULL,
+    invoice_number TEXT DEFAULT '',
+    total_amount REAL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    purchase_date TEXT DEFAULT (datetime('now','localtime')),
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS purchase_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purchase_id INTEGER NOT NULL,
+    medicine_id INTEGER NOT NULL,
+    batch_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    purchase_rate REAL NOT NULL,
+    selling_rate REAL NOT NULL DEFAULT 0,
+    mrp REAL NOT NULL DEFAULT 0,
+    FOREIGN KEY (purchase_id) REFERENCES purchases(id) ON DELETE CASCADE,
+    FOREIGN KEY (medicine_id) REFERENCES medicines(id),
+    FOREIGN KEY (batch_id) REFERENCES batches(id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_medicines_brand ON medicines(brand_name);
+  CREATE INDEX IF NOT EXISTS idx_batches_medicine ON batches(medicine_id);
+  CREATE INDEX IF NOT EXISTS idx_batches_expiry ON batches(expiry_date);
+  CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(created_at);
+  CREATE INDEX IF NOT EXISTS idx_invoices_customer ON invoices(customer_id);
+  CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id);
+  CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone);
+`);
+
+// Insert default settings if not exist
+const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+const defaults = {
+  shop_name: 'Shree Samarth Medical',
+  shop_address: '',
+  shop_phone: '',
+  shop_gst: '',
+  shop_dl: '',
+  low_stock_threshold: '10',
+  expiry_alert_days: '90'
+};
+for (const [key, value] of Object.entries(defaults)) {
+  insertSetting.run(key, value);
+}
+
+module.exports = db;

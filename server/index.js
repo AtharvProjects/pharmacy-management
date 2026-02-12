@@ -1,0 +1,700 @@
+const express = require('express');
+const cors = require('cors');
+const db = require('./db');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// ============ SETTINGS ============
+app.get('/api/settings', (req, res) => {
+  const rows = db.prepare('SELECT key, value FROM settings').all();
+  const settings = {};
+  rows.forEach(r => settings[r.key] = r.value);
+  res.json(settings);
+});
+
+app.put('/api/settings', (req, res) => {
+  const update = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+  const txn = db.transaction((data) => {
+    for (const [key, value] of Object.entries(data)) {
+      update.run(key, String(value));
+    }
+  });
+  txn(req.body);
+  res.json({ success: true });
+});
+
+
+// ============ MEDICINES ============
+app.get('/api/medicines', (req, res) => {
+  const { search, active_only } = req.query;
+  let query = `SELECT m.*, 
+    COALESCE(SUM(b.quantity), 0) as total_stock,
+    MIN(b.expiry_date) as nearest_expiry
+    FROM medicines m
+    LEFT JOIN batches b ON b.medicine_id = m.id`;
+  const params = [];
+  const conditions = [];
+  
+  if (active_only !== 'false') {
+    conditions.push('m.is_active = 1');
+  }
+  if (search) {
+    conditions.push('(m.brand_name LIKE ? OR m.generic_name LIKE ? OR m.company_name LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  if (conditions.length) query += ' WHERE ' + conditions.join(' AND ');
+  query += ' GROUP BY m.id ORDER BY m.brand_name';
+  
+  res.json(db.prepare(query).all(...params));
+});
+
+app.get('/api/medicines/:id', (req, res) => {
+  const med = db.prepare('SELECT * FROM medicines WHERE id = ?').get(req.params.id);
+  if (!med) return res.status(404).json({ error: 'Medicine not found' });
+  const batches = db.prepare('SELECT * FROM batches WHERE medicine_id = ? ORDER BY expiry_date').all(req.params.id);
+  res.json({ ...med, batches });
+});
+
+app.post('/api/medicines', (req, res) => {
+  const { brand_name, generic_name, company_name, drug_group, unit_category, hsn_code, gst_percent, schedule } = req.body;
+  if (!brand_name) return res.status(400).json({ error: 'Brand name is required' });
+  try {
+    const result = db.prepare(
+      `INSERT INTO medicines (brand_name, generic_name, company_name, drug_group, unit_category, hsn_code, gst_percent, schedule)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(brand_name, generic_name || '', company_name || '', drug_group || '', unit_category || 'Tablet', hsn_code || '', gst_percent || 12, schedule || '');
+    res.json({ id: result.lastInsertRowid, ...req.body });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/medicines/:id', (req, res) => {
+  const { brand_name, generic_name, company_name, drug_group, unit_category, hsn_code, gst_percent, schedule, is_active } = req.body;
+  try {
+    db.prepare(
+      `UPDATE medicines SET brand_name=?, generic_name=?, company_name=?, drug_group=?, unit_category=?, hsn_code=?, gst_percent=?, schedule=?, is_active=?, updated_at=datetime('now','localtime') WHERE id=?`
+    ).run(brand_name, generic_name || '', company_name || '', drug_group || '', unit_category || 'Tablet', hsn_code || '', gst_percent || 12, schedule || '', is_active !== undefined ? is_active : 1, req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/medicines/:id', (req, res) => {
+  try {
+    const txn = db.transaction(() => {
+      // 1. Check if medicine is used in invoice_items
+      const usedInInvoices = db.prepare('SELECT COUNT(*) as count FROM invoice_items WHERE medicine_id = ?').get(req.params.id);
+      if (usedInInvoices.count > 0) {
+        throw new Error(`Cannot delete: Medicine used in ${usedInInvoices.count} invoices. Archive it instead.`);
+      }
+      
+      // 2. Check if medicine is used in purchase_items
+      const usedInPurchases = db.prepare('SELECT COUNT(*) as count FROM purchase_items WHERE medicine_id = ?').get(req.params.id);
+      if (usedInPurchases.count > 0) {
+        throw new Error(`Cannot delete: Medicine used in ${usedInPurchases.count} purchase entries.`);
+      }
+
+      // 3. Check if any batches of this medicine are used
+      // Even if medicine_id is not directly in items (redundant but possible), batch_id definitely is.
+      const batches = db.prepare('SELECT id FROM batches WHERE medicine_id = ?').all(req.params.id);
+      for (const batch of batches) {
+        const batchUsedInInv = db.prepare('SELECT COUNT(*) as count FROM invoice_items WHERE batch_id = ?').get(batch.id);
+        if (batchUsedInInv.count > 0) {
+          throw new Error(`Cannot delete: One or more batches of this medicine are used in invoices.`);
+        }
+        const batchUsedInPur = db.prepare('SELECT COUNT(*) as count FROM purchase_items WHERE batch_id = ?').get(batch.id);
+        if (batchUsedInPur.count > 0) {
+          throw new Error(`Cannot delete: One or more batches of this medicine are used in purchase entries.`);
+        }
+      }
+
+      // If we got here, it's safe to delete
+      db.prepare('DELETE FROM batches WHERE medicine_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM medicines WHERE id = ?').run(req.params.id);
+    });
+
+    txn();
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Delete medicine error:', err);
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============ BATCHES ============
+app.get('/api/batches', (req, res) => {
+  const { medicine_id, low_stock, expiring } = req.query;
+  let query = `SELECT b.*, m.brand_name, m.company_name, m.unit_category 
+    FROM batches b JOIN medicines m ON b.medicine_id = m.id WHERE 1=1`;
+  const params = [];
+  if (medicine_id) { query += ' AND b.medicine_id = ?'; params.push(medicine_id); }
+  if (low_stock) { query += ' AND b.quantity > 0 AND b.quantity <= ?'; params.push(parseInt(low_stock)); }
+  if (expiring) { query += ` AND b.expiry_date <= date('now', '+' || ? || ' days') AND b.quantity > 0`; params.push(parseInt(expiring)); }
+  query += ' ORDER BY b.expiry_date';
+  res.json(db.prepare(query).all(...params));
+});
+
+app.post('/api/batches', (req, res) => {
+  const { medicine_id, batch_number, mfg_date, expiry_date, purchase_rate, selling_rate, mrp, quantity, supplier_id } = req.body;
+  if (!medicine_id || !batch_number || !expiry_date) return res.status(400).json({ error: 'medicine_id, batch_number, expiry_date required' });
+  const result = db.prepare(
+    `INSERT INTO batches (medicine_id, batch_number, mfg_date, expiry_date, purchase_rate, selling_rate, mrp, quantity, supplier_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(medicine_id, batch_number, mfg_date || '', expiry_date, purchase_rate || 0, selling_rate || 0, mrp || 0, quantity || 0, supplier_id || null);
+  res.json({ id: result.lastInsertRowid });
+});
+
+app.put('/api/batches/:id', (req, res) => {
+  const { batch_number, mfg_date, expiry_date, purchase_rate, selling_rate, mrp, quantity } = req.body;
+  db.prepare(
+    `UPDATE batches SET batch_number=?, mfg_date=?, expiry_date=?, purchase_rate=?, selling_rate=?, mrp=?, quantity=? WHERE id=?`
+  ).run(batch_number, mfg_date, expiry_date, purchase_rate, selling_rate, mrp, quantity, req.params.id);
+  res.json({ success: true });
+});
+
+
+app.delete('/api/batches/:id', (req, res) => {
+  try {
+    const usedInInvoices = db.prepare('SELECT COUNT(*) as count FROM invoice_items WHERE batch_id = ?').get(req.params.id);
+    if (usedInInvoices.count > 0) {
+      return res.status(400).json({ error: `Cannot delete: Batch used in ${usedInInvoices.count} invoices. Delete the invoices first.` });
+    }
+    const usedInPurchases = db.prepare('SELECT COUNT(*) as count FROM purchase_items WHERE batch_id = ?').get(req.params.id);
+    if (usedInPurchases.count > 0) {
+      return res.status(400).json({ error: `Cannot delete: Batch used in ${usedInPurchases.count} purchase entries.` });
+    }
+    db.prepare('DELETE FROM batches WHERE id = ?').run(req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============ CUSTOMERS ============
+app.get('/api/customers', (req, res) => {
+  const { search } = req.query;
+  let query = 'SELECT * FROM customers';
+  const params = [];
+  if (search) { query += ' WHERE name LIKE ? OR phone LIKE ?'; params.push(`%${search}%`, `%${search}%`); }
+  query += ' ORDER BY name';
+  res.json(db.prepare(query).all(...params));
+});
+
+app.get('/api/customers/:id', (req, res) => {
+  const c = db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id);
+  if (!c) return res.status(404).json({ error: 'Not found' });
+  const invoices = db.prepare('SELECT * FROM invoices WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50').all(req.params.id);
+  res.json({ ...c, invoices });
+});
+
+app.post('/api/customers', (req, res) => {
+  const { name, phone, address } = req.body;
+  if (!name) return res.status(400).json({ error: 'Name is required' });
+  try {
+    const result = db.prepare('INSERT INTO customers (name, phone, address) VALUES (?, ?, ?)').run(name, phone || '', address || '');
+    res.json({ id: result.lastInsertRowid, name, phone, address, credit_balance: 0 });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/customers/:id', (req, res) => {
+  const { name, phone, address } = req.body;
+  try {
+    db.prepare(`UPDATE customers SET name=?, phone=?, address=?, updated_at=datetime('now','localtime') WHERE id=?`).run(name, phone || '', address || '', req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/customers/:id', (req, res) => {
+  try {
+    const hasInvoices = db.prepare('SELECT COUNT(*) as count FROM invoices WHERE customer_id = ?').get(req.params.id);
+    if (hasInvoices.count > 0) {
+      throw new Error(`Cannot delete: Customer has ${hasInvoices.count} invoices. Delete the invoices first or archive this customer.`);
+    }
+    db.prepare('DELETE FROM customers WHERE id = ?').run(req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============ DOCTORS ============
+app.get('/api/doctors', (req, res) => {
+  const { search } = req.query;
+  let query = 'SELECT * FROM doctors';
+  const params = [];
+  if (search) { query += ' WHERE name LIKE ? OR hospital LIKE ?'; params.push(`%${search}%`, `%${search}%`); }
+  query += ' ORDER BY name';
+  res.json(db.prepare(query).all(...params));
+});
+
+app.post('/api/doctors', (req, res) => {
+  const { name, hospital, phone, address, specialization } = req.body;
+  if (!name) return res.status(400).json({ error: 'Name required' });
+  try {
+    const result = db.prepare('INSERT INTO doctors (name, hospital, phone, address, specialization) VALUES (?, ?, ?, ?, ?)').run(name, hospital || '', phone || '', address || '', specialization || '');
+    res.json({ id: result.lastInsertRowid, ...req.body });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/doctors/:id', (req, res) => {
+  const { name, hospital, phone, address, specialization } = req.body;
+  try {
+    db.prepare('UPDATE doctors SET name=?, hospital=?, phone=?, address=?, specialization=? WHERE id=?').run(name, hospital || '', phone || '', address || '', specialization || '', req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/doctors/:id', (req, res) => {
+  try {
+    const hasInvoices = db.prepare('SELECT COUNT(*) as count FROM invoices WHERE doctor_id = ?').get(req.params.id);
+    if (hasInvoices.count > 0) {
+      throw new Error(`Cannot delete: Doctor associated with ${hasInvoices.count} invoices. You can archive this doctor instead.`);
+    }
+    db.prepare('DELETE FROM doctors WHERE id = ?').run(req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============ SUPPLIERS ============
+app.get('/api/suppliers', (req, res) => {
+  const { search } = req.query;
+  let query = 'SELECT * FROM suppliers';
+  const params = [];
+  if (search) { query += ' WHERE name LIKE ? OR phone LIKE ?'; params.push(`%${search}%`, `%${search}%`); }
+  query += ' ORDER BY name';
+  res.json(db.prepare(query).all(...params));
+});
+
+app.post('/api/suppliers', (req, res) => {
+  const { name, phone, email, address, gst_number, dl_number } = req.body;
+  if (!name) return res.status(400).json({ error: 'Name required' });
+  try {
+    const result = db.prepare('INSERT INTO suppliers (name, phone, email, address, gst_number, dl_number) VALUES (?, ?, ?, ?, ?, ?)').run(name, phone || '', email || '', address || '', gst_number || '', dl_number || '');
+    res.json({ id: result.lastInsertRowid, ...req.body });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/suppliers/:id', (req, res) => {
+  const { name, phone, email, address, gst_number, dl_number } = req.body;
+  try {
+    db.prepare('UPDATE suppliers SET name=?, phone=?, email=?, address=?, gst_number=?, dl_number=? WHERE id=?').run(name, phone || '', email || '', address || '', gst_number || '', dl_number || '', req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/suppliers/:id', (req, res) => {
+  try {
+    const txn = db.transaction(() => {
+      const hasPurchases = db.prepare('SELECT COUNT(*) as count FROM purchases WHERE supplier_id = ?').get(req.params.id);
+      if (hasPurchases.count > 0) {
+        throw new Error(`Cannot delete: Supplier has ${hasPurchases.count} purchase entries.`);
+      }
+      
+      const hasBatches = db.prepare('SELECT COUNT(*) as count FROM batches WHERE supplier_id = ?').get(req.params.id);
+      if (hasBatches.count > 0) {
+        throw new Error(`Cannot delete: Supplier is linked to existing batches.`);
+      }
+
+      db.prepare('DELETE FROM suppliers WHERE id = ?').run(req.params.id);
+    });
+    txn();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============ INVOICES / BILLING ============
+app.get('/api/invoices', (req, res) => {
+  const { date, from, to, customer_id, limit: lim } = req.query;
+  let query = `SELECT i.*, c.name as customer_name, d.name as doctor_name 
+    FROM invoices i 
+    LEFT JOIN customers c ON i.customer_id = c.id 
+    LEFT JOIN doctors d ON i.doctor_id = d.id WHERE 1=1`;
+  const params = [];
+  if (date) { query += ` AND date(i.created_at) = ?`; params.push(date); }
+  if (from) { query += ` AND date(i.created_at) >= ?`; params.push(from); }
+  if (to) { query += ` AND date(i.created_at) <= ?`; params.push(to); }
+  if (customer_id) { query += ` AND i.customer_id = ?`; params.push(customer_id); }
+  query += ' ORDER BY i.created_at DESC';
+  if (lim) { query += ' LIMIT ?'; params.push(parseInt(lim)); }
+  res.json(db.prepare(query).all(...params));
+});
+
+app.get('/api/invoices/:id', (req, res) => {
+  const inv = db.prepare(`SELECT i.*, c.name as customer_name, c.phone as customer_phone, d.name as doctor_name, d.hospital as doctor_hospital
+    FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id LEFT JOIN doctors d ON i.doctor_id = d.id WHERE i.id = ?`).get(req.params.id);
+  if (!inv) return res.status(404).json({ error: 'Not found' });
+  const items = db.prepare(`SELECT ii.*, m.brand_name, m.company_name, m.unit_category, b.batch_number, b.expiry_date
+    FROM invoice_items ii JOIN medicines m ON ii.medicine_id = m.id JOIN batches b ON ii.batch_id = b.id WHERE ii.invoice_id = ?`).all(req.params.id);
+  res.json({ ...inv, items });
+});
+
+// Generate next invoice number
+function getNextInvoiceNumber() {
+  const today = new Date();
+  const prefix = `INV${String(today.getFullYear()).slice(2)}${String(today.getMonth()+1).padStart(2,'0')}`;
+  const last = db.prepare(`SELECT invoice_number FROM invoices WHERE invoice_number LIKE ? ORDER BY id DESC LIMIT 1`).get(`${prefix}%`);
+  if (!last) return `${prefix}0001`;
+  const num = parseInt(last.invoice_number.slice(prefix.length)) + 1;
+  return `${prefix}${String(num).padStart(4, '0')}`;
+}
+
+app.post('/api/invoices', (req, res) => {
+  const { customer_id, doctor_id, items, payment_mode, discount_amount, notes, amount_paid } = req.body;
+  if (!items || !items.length) return res.status(400).json({ error: 'No items' });
+
+  const txn = db.transaction(() => {
+    const invoice_number = getNextInvoiceNumber();
+    let subtotal = 0;
+    let gst_amount = 0;
+
+    // Validate stock first
+    for (const item of items) {
+      const batch = db.prepare('SELECT quantity FROM batches WHERE id = ?').get(item.batch_id);
+      if (!batch || batch.quantity < item.quantity) {
+        throw new Error(`Insufficient stock for batch ${item.batch_id}. Available: ${batch ? batch.quantity : 0}, Requested: ${item.quantity}`);
+      }
+    }
+
+    // Calculate totals
+    for (const item of items) {
+      const batch = db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
+      const price = item.unit_price || batch.selling_rate;
+      const disc = item.discount_percent || 0;
+      const lineTotal = item.quantity * price * (1 - disc / 100);
+      const gstPct = item.gst_percent || 12;
+      const lineGst = lineTotal * gstPct / (100 + gstPct);
+      subtotal += lineTotal - lineGst;
+      gst_amount += lineGst;
+    }
+
+    const total_amount = subtotal + gst_amount - (discount_amount || 0);
+    const paid = amount_paid !== undefined ? amount_paid : total_amount;
+    const credit = total_amount - paid;
+
+    const invResult = db.prepare(
+      `INSERT INTO invoices (invoice_number, customer_id, doctor_id, subtotal, discount_amount, gst_amount, total_amount, payment_mode, amount_paid, credit_amount, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(invoice_number, customer_id || null, doctor_id || null, subtotal, discount_amount || 0, gst_amount, total_amount, payment_mode || 'Cash', paid, credit, notes || '');
+
+    const invoiceId = invResult.lastInsertRowid;
+
+    // Insert items and reduce stock
+    const insertItem = db.prepare(
+      `INSERT INTO invoice_items (invoice_id, medicine_id, batch_id, quantity, unit_price, mrp, discount_percent, gst_percent, gst_amount, total)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const reduceStock = db.prepare('UPDATE batches SET quantity = quantity - ? WHERE id = ? AND quantity >= ?');
+
+    for (const item of items) {
+      const batch = db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
+      const price = item.unit_price || batch.selling_rate;
+      const disc = item.discount_percent || 0;
+      const gstPct = item.gst_percent || 12;
+      const lineTotal = item.quantity * price * (1 - disc / 100);
+      const lineGst = lineTotal * gstPct / (100 + gstPct);
+      
+      insertItem.run(invoiceId, item.medicine_id, item.batch_id, item.quantity, price, batch.mrp, disc, gstPct, lineGst, lineTotal);
+      
+      const stockResult = reduceStock.run(item.quantity, item.batch_id, item.quantity);
+      if (stockResult.changes === 0) throw new Error('Stock became insufficient during transaction');
+    }
+
+    // Update customer credit if udhaari
+    if (credit > 0 && customer_id) {
+      db.prepare('UPDATE customers SET credit_balance = credit_balance + ? WHERE id = ?').run(credit, customer_id);
+    }
+
+    return { id: invoiceId, invoice_number, total_amount, credit_amount: credit };
+  });
+
+  try {
+    const result = txn();
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/invoices/:id', (req, res) => {
+  const txn = db.transaction(() => {
+    const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id);
+    if (!inv) throw new Error('Invoice not found');
+
+    // Restore stock
+    const items = db.prepare('SELECT * FROM invoice_items WHERE invoice_id = ?').all(req.params.id);
+    const restoreStock = db.prepare('UPDATE batches SET quantity = quantity + ? WHERE id = ?');
+    
+    for (const item of items) {
+      restoreStock.run(item.quantity, item.batch_id);
+    }
+
+    // Revert customer credit
+    if (inv.customer_id && inv.credit_amount > 0) {
+      db.prepare('UPDATE customers SET credit_balance = credit_balance - ? WHERE id = ?').run(inv.credit_amount, inv.customer_id);
+    }
+
+    db.prepare('DELETE FROM invoice_items WHERE invoice_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM invoices WHERE id = ?').run(req.params.id);
+    
+    return { success: true };
+  });
+
+  try {
+    const result = txn();
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============ PURCHASES ============
+app.get('/api/purchases', (req, res) => {
+  const rows = db.prepare(`SELECT p.*, s.name as supplier_name FROM purchases p LEFT JOIN suppliers s ON p.supplier_id = s.id ORDER BY p.created_at DESC`).all();
+  res.json(rows);
+});
+
+app.get('/api/purchases/:id', (req, res) => {
+  const p = db.prepare(`SELECT p.*, s.name as supplier_name FROM purchases p LEFT JOIN suppliers s ON p.supplier_id = s.id WHERE p.id = ?`).get(req.params.id);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const items = db.prepare(`SELECT pi.*, m.brand_name, b.batch_number, b.expiry_date 
+    FROM purchase_items pi JOIN medicines m ON pi.medicine_id = m.id JOIN batches b ON pi.batch_id = b.id WHERE pi.purchase_id = ?`).all(req.params.id);
+  res.json({ ...p, items });
+});
+
+app.post('/api/purchases', (req, res) => {
+  const { supplier_id, invoice_number, items, notes, purchase_date } = req.body;
+  if (!supplier_id || !items || !items.length) return res.status(400).json({ error: 'supplier_id and items required' });
+
+  const txn = db.transaction(() => {
+    let total = 0;
+    const purchaseResult = db.prepare(
+      `INSERT INTO purchases (supplier_id, invoice_number, total_amount, notes, purchase_date) VALUES (?, ?, 0, ?, ?)`
+    ).run(supplier_id, invoice_number || '', notes || '', purchase_date || new Date().toISOString().slice(0, 10));
+    const purchaseId = purchaseResult.lastInsertRowid;
+
+    for (const item of items) {
+      // Create batch
+      const batchResult = db.prepare(
+        `INSERT INTO batches (medicine_id, batch_number, mfg_date, expiry_date, purchase_rate, selling_rate, mrp, quantity, supplier_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(item.medicine_id, item.batch_number, item.mfg_date || '', item.expiry_date, item.purchase_rate, item.selling_rate || 0, item.mrp || 0, item.quantity, supplier_id);
+
+      const batchId = batchResult.lastInsertRowid;
+      const lineTotal = item.quantity * item.purchase_rate;
+      total += lineTotal;
+
+      db.prepare(
+        `INSERT INTO purchase_items (purchase_id, medicine_id, batch_id, quantity, purchase_rate, selling_rate, mrp)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(purchaseId, item.medicine_id, batchId, item.quantity, item.purchase_rate, item.selling_rate || 0, item.mrp || 0);
+    }
+
+    db.prepare('UPDATE purchases SET total_amount = ? WHERE id = ?').run(total, purchaseId);
+    return { id: purchaseId, total_amount: total };
+  });
+
+  try {
+    const result = txn();
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/purchases/:id', (req, res) => {
+  const txn = db.transaction(() => {
+    // Check if any items from this purchase have been sold
+    // We do this by checking if current batch quantity < purchase quantity
+    // This assumes batch numbers are unique per purchase or handled correctly
+    const items = db.prepare('SELECT * FROM purchase_items WHERE purchase_id = ?').all(req.params.id);
+    if (items.length === 0) {
+      db.prepare('DELETE FROM purchases WHERE id = ?').run(req.params.id);
+      return { success: true };
+    }
+
+    const checkBatch = db.prepare('SELECT quantity FROM batches WHERE id = ?');
+    const updateBatch = db.prepare('UPDATE batches SET quantity = quantity - ? WHERE id = ?');
+    const deleteBatch = db.prepare('DELETE FROM batches WHERE id = ?');
+
+    for (const item of items) {
+      const batch = checkBatch.get(item.batch_id);
+      if (!batch) continue; // Batch already deleted?
+      
+      // If we sold any, current quantity will be less than purchased quantity
+      // Logic: If I bought 10, and sold 2, I have 8. 
+      // If I try to delete purchase, I need to remove 10. 8 - 10 = -2.
+      // So if quantity < item.quantity, we cannot delete.
+      if (batch.quantity < item.quantity) {
+        throw new Error(`Cannot delete purchase: Batch ${item.batch_id} has been sold partially. Current: ${batch.quantity}, Purchased: ${item.quantity}`);
+      }
+      
+      // Reduce stock
+      updateBatch.run(item.quantity, item.batch_id);
+      
+      // If stock becomes 0, check if we should delete the batch?
+      // For now, let's keep it simple: if 0, maybe delete it if it was created by this purchase?
+      // Since we don't track "created_by_purchase_id" on batches directly (only via items), let's just leave it with 0 quantity or delete if 0.
+      const newBatch = checkBatch.get(item.batch_id);
+      if (newBatch && newBatch.quantity === 0) {
+        // Optional: delete batch if empty to keep clean
+        // But need to ensure it's not used in other purchases (unlikely for batch)
+        deleteBatch.run(item.batch_id);
+      }
+    }
+
+    db.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM purchases WHERE id = ?').run(req.params.id);
+    return { success: true };
+  });
+
+  try {
+    const result = txn();
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============ DASHBOARD / REPORTS ============
+app.get('/api/dashboard', (req, res) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const monthStart = today.slice(0, 7) + '-01';
+
+  const todaySales = db.prepare(`SELECT COALESCE(SUM(total_amount), 0) as total, COUNT(*) as count FROM invoices WHERE date(created_at) = ?`).get(today);
+  const todayCash = db.prepare(`SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE date(created_at) = ? AND payment_mode = 'Cash'`).get(today);
+  const todayUPI = db.prepare(`SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE date(created_at) = ? AND payment_mode = 'UPI'`).get(today);
+  const todayCredit = db.prepare(`SELECT COALESCE(SUM(credit_amount), 0) as total FROM invoices WHERE date(created_at) = ? AND credit_amount > 0`).get(today);
+  
+  const monthlySales = db.prepare(`SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE date(created_at) >= ?`).get(monthStart);
+  const monthlyPurchases = db.prepare(`SELECT COALESCE(SUM(total_amount), 0) as total FROM purchases WHERE date(created_at) >= ?`).get(monthStart);
+
+  const lowStockThreshold = db.prepare("SELECT value FROM settings WHERE key = 'low_stock_threshold'").get();
+  const threshold = lowStockThreshold ? parseInt(lowStockThreshold.value) : 10;
+  
+  const lowStock = db.prepare(`SELECT m.brand_name, m.company_name, COALESCE(SUM(b.quantity), 0) as total_stock 
+    FROM medicines m LEFT JOIN batches b ON b.medicine_id = m.id WHERE m.is_active = 1 
+    GROUP BY m.id HAVING total_stock <= ? AND total_stock >= 0 ORDER BY total_stock LIMIT 10`).all(threshold);
+
+  const expiryAlertDays = db.prepare("SELECT value FROM settings WHERE key = 'expiry_alert_days'").get();
+  const days = expiryAlertDays ? parseInt(expiryAlertDays.value) : 90;
+  
+  const expiring = db.prepare(`SELECT b.*, m.brand_name, m.company_name FROM batches b 
+    JOIN medicines m ON b.medicine_id = m.id 
+    WHERE b.expiry_date <= date('now', '+' || ? || ' days') AND b.quantity > 0 
+    ORDER BY b.expiry_date LIMIT 10`).all(days);
+
+  const recentInvoices = db.prepare(`SELECT i.*, c.name as customer_name FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id ORDER BY i.created_at DESC LIMIT 10`).all();
+
+  const totalOutstanding = db.prepare(`SELECT COALESCE(SUM(credit_balance), 0) as total FROM customers WHERE credit_balance > 0`).get();
+
+  // Fast moving - top 10 medicines by quantity sold this month
+  const fastMoving = db.prepare(`SELECT m.brand_name, m.company_name, SUM(ii.quantity) as total_sold
+    FROM invoice_items ii JOIN invoices i ON ii.invoice_id = i.id JOIN medicines m ON ii.medicine_id = m.id
+    WHERE date(i.created_at) >= ? GROUP BY ii.medicine_id ORDER BY total_sold DESC LIMIT 10`).all(monthStart);
+
+  res.json({
+    today: { total: todaySales.total, count: todaySales.count, cash: todayCash.total, upi: todayUPI.total, credit: todayCredit.total },
+    monthly: { sales: monthlySales.total, purchases: monthlyPurchases.total, profit: monthlySales.total - monthlyPurchases.total },
+    lowStock,
+    expiring,
+    recentInvoices,
+    totalOutstanding: totalOutstanding.total,
+    fastMoving
+  });
+});
+
+// Reports
+app.get('/api/reports/sales', (req, res) => {
+  const { from, to, group_by } = req.query;
+  let dateGroup = "date(created_at)";
+  if (group_by === 'month') dateGroup = "strftime('%Y-%m', created_at)";
+  
+  let query = `SELECT ${dateGroup} as period, SUM(total_amount) as total, COUNT(*) as count,
+    SUM(CASE WHEN payment_mode='Cash' THEN total_amount ELSE 0 END) as cash,
+    SUM(CASE WHEN payment_mode='UPI' THEN total_amount ELSE 0 END) as upi,
+    SUM(credit_amount) as credit
+    FROM invoices WHERE 1=1`;
+  const params = [];
+  if (from) { query += ' AND date(created_at) >= ?'; params.push(from); }
+  if (to) { query += ' AND date(created_at) <= ?'; params.push(to); }
+  query += ` GROUP BY ${dateGroup} ORDER BY period DESC`;
+  res.json(db.prepare(query).all(...params));
+});
+
+app.get('/api/reports/profit', (req, res) => {
+  const { from, to } = req.query;
+  let salesQuery = `SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE 1=1`;
+  let purchaseQuery = `SELECT COALESCE(SUM(total_amount), 0) as total FROM purchases WHERE 1=1`;
+  const params1 = [], params2 = [];
+  if (from) { salesQuery += ' AND date(created_at) >= ?'; purchaseQuery += ' AND date(created_at) >= ?'; params1.push(from); params2.push(from); }
+  if (to) { salesQuery += ' AND date(created_at) <= ?'; purchaseQuery += ' AND date(created_at) <= ?'; params1.push(to); params2.push(to); }
+  const sales = db.prepare(salesQuery).get(...params1);
+  const purchases = db.prepare(purchaseQuery).get(...params2);
+  res.json({ sales: sales.total, purchases: purchases.total, profit: sales.total - purchases.total });
+});
+
+app.get('/api/reports/outstanding', (req, res) => {
+  const rows = db.prepare(`SELECT c.*, 
+    (SELECT COUNT(*) FROM invoices WHERE customer_id = c.id AND credit_amount > 0) as credit_invoices
+    FROM customers c WHERE c.credit_balance > 0 ORDER BY c.credit_balance DESC`).all();
+  res.json(rows);
+});
+
+// Pay off credit
+app.post('/api/customers/:id/pay-credit', (req, res) => {
+  const { amount } = req.body;
+  if (!amount || amount <= 0) return res.status(400).json({ error: 'Invalid amount' });
+  const customer = db.prepare('SELECT credit_balance FROM customers WHERE id = ?').get(req.params.id);
+  if (!customer) return res.status(404).json({ error: 'Customer not found' });
+  if (amount > customer.credit_balance) return res.status(400).json({ error: 'Amount exceeds outstanding balance' });
+  db.prepare('UPDATE customers SET credit_balance = credit_balance - ? WHERE id = ?').run(amount, req.params.id);
+  res.json({ success: true, new_balance: customer.credit_balance - amount });
+});
+
+// Daily sales chart data for last 7 days
+app.get('/api/reports/daily-chart', (req, res) => {
+  const rows = db.prepare(`
+    WITH RECURSIVE dates(d) AS (
+      SELECT date('now', '-6 days')
+      UNION ALL
+      SELECT date(d, '+1 day') FROM dates WHERE d < date('now')
+    )
+    SELECT dates.d as date, COALESCE(SUM(i.total_amount), 0) as total, COUNT(i.id) as count
+    FROM dates LEFT JOIN invoices i ON date(i.created_at) = dates.d
+    GROUP BY dates.d ORDER BY dates.d
+  `).all();
+  res.json(rows);
+});
+
+// Error Handler Middleware
+app.use((err, req, res, next) => {
+  console.error(err.stack);
+  res.status(err.status || 500).json({
+    error: err.message || 'Internal Server Error'
+  });
+});
+
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => {
+  console.log(`Shree Samarth Medical API running on port ${PORT}`);
+});
