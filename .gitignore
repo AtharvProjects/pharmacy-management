@@ -6,3 +6,8 @@ build/
 *.zip
 *.app
 .env
+data/
+debug.log
+.DS_Store
+**/.DS_Store
+release/
