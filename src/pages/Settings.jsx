@@ -1,14 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
 import { Save, Settings as SettingsIcon, Bell, Printer, Phone } from 'lucide-react';
+import WhatsAppSetup from '../components/WhatsAppSetup';
 
 export default function Settings() {
   const [settings, setSettings] = useState({
-    shop_name: '',
-    shop_address: '',
-    shop_phone: '',
-    shop_gst: '',
-    shop_dl: '',
+      shop_name: '',
+      shop_address: '',
+      shop_phone: '',
+      shop_email: '',
+      shop_gst: '',
+      shop_dl: '',
+
     low_stock_threshold: '10',
     expiry_alert_days: '90',
     whatsapp_enabled: 'true',
@@ -99,6 +102,16 @@ export default function Settings() {
                 onChange={handleChange} 
               />
             </div>
+
+            <div className="form-group">
+              <label className="form-label">Email Address</label>
+              <input 
+                type="email" name="shop_email" 
+                className="form-input" 
+                value={settings.shop_email} 
+                onChange={handleChange} 
+              />
+            </div>
             
             <div className="form-row">
               <div className="form-group">
@@ -153,36 +166,11 @@ export default function Settings() {
               </div>
             </div>
 
-            {/* WhatsApp Integration */}
-            <div className="glass-card">
-              <div className="flex items-center gap-2 mb-4 text-green-600 font-semibold border-b pb-2">
-                <Phone size={18} />
-                <h3>WhatsApp Integration</h3>
-              </div>
-              
-              <div className="form-group">
-                <label className="form-label flex items-center gap-2">
-                  <input 
-                    type="checkbox" 
-                    name="whatsapp_enabled" 
-                    checked={settings.whatsapp_enabled === 'true'} 
-                    onChange={e => setSettings({...settings, whatsapp_enabled: e.target.checked ? 'true' : 'false'})}
-                  />
-                  Enable WhatsApp Billing
-                </label>
-              </div>
-              
-              {settings.whatsapp_enabled === 'true' && (
-                <>
-                  <div className="p-3 bg-green-50 rounded-md text-xs text-green-800 mb-3 border border-green-100">
-                    Integration with WhatsApp Web is active. Bills will open in WhatsApp Web automatically.
-                  </div>
-                  {/* Future: Add API keys here if using a paid WhatsApp API provider */}
-                </>
-              )}
+              {/* WhatsApp Integration */}
+              <WhatsAppSetup />
             </div>
           </div>
-        </div>
+
 
         <div className="flex justify-end mt-6 pb-10">
           <button type="submit" className="btn btn-primary" disabled={saving}>

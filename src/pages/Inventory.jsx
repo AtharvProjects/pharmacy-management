@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { api } from '../services/api';
 import { useToast } from '../App';
 import { Search, Plus, Edit2, Package, X, Trash2 } from 'lucide-react';
+import Fuse from 'fuse.js';
 
 export default function Inventory() {
   const [medicines, setMedicines] = useState([]);
@@ -14,10 +15,21 @@ export default function Inventory() {
   const showToast = useToast();
 
   const load = useCallback(() => {
-    api.getMedicines(search).then(setMedicines).catch(() => showToast('Failed to load', 'error')).finally(() => setLoading(false));
-  }, [search]);
+    setLoading(true);
+    api.getMedicines().then(setMedicines).catch(() => showToast('Failed to load', 'error')).finally(() => setLoading(false));
+  }, [showToast]);
 
-  useEffect(() => { const t = setTimeout(load, 300); return () => clearTimeout(t); }, [load]);
+  useEffect(() => { load(); }, [load]);
+
+  const fuse = useMemo(() => new Fuse(medicines, {
+    keys: ['brand_name', 'generic_name', 'company_name', 'drug_group'],
+    threshold: 0.3,
+  }), [medicines]);
+
+  const filteredMedicines = useMemo(() => {
+    if (!search.trim()) return medicines;
+    return fuse.search(search).map(r => r.item);
+  }, [search, medicines, fuse]);
 
   const handleDeleteMedicine = async (id) => {
     if (!window.confirm('Are you sure you want to delete this medicine? This will also delete all its batches.')) return;
@@ -45,7 +57,7 @@ export default function Inventory() {
       </div>
 
       <div className="glass-card">
-        {loading ? <p className="text-muted text-center">Loading...</p> : medicines.length === 0 ? (
+        {loading ? <p className="text-muted text-center">Loading...</p> : filteredMedicines.length === 0 ? (
           <div className="empty-state"><Package size={40}/><p>No medicines found. Add your first medicine.</p></div>
         ) : (
           <table className="data-table">
@@ -62,7 +74,7 @@ export default function Inventory() {
               </tr>
             </thead>
             <tbody>
-              {medicines.map(m => {
+              {filteredMedicines.map(m => {
                 const lowStock = m.total_stock <= 10;
                 const nearExpiry = m.nearest_expiry && new Date(m.nearest_expiry) < new Date(Date.now() + 90*24*60*60*1000);
                 return (

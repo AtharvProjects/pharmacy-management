@@ -3,6 +3,7 @@ import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import Dashboard from './pages/Dashboard';
 import Billing from './pages/Billing';
+import Bills from './pages/Bills';
 import Inventory from './pages/Inventory';
 import Customers from './pages/Customers';
 import Doctors from './pages/Doctors';
@@ -17,6 +18,7 @@ export const useToast = () => useContext(ToastContext);
 const pages = {
   dashboard: Dashboard,
   billing: Billing,
+  bills: Bills,
   inventory: Inventory,
   customers: Customers,
   doctors: Doctors,
@@ -87,9 +89,9 @@ export default function App() {
       </div>
       <ToastContainer toasts={toasts} />
       {/* Shortcut Hint */}
-      <div style={{ position: 'fixed', bottom: 10, right: 10, fontSize: 10, color: 'rgba(0,0,0,0.3)', pointerEvents: 'none', zIndex: 1000 }}>
-        F1: Dash | F2: Bill | F3: Inv | F4: Buy | F5: Cust | F6: Doc | F7: Sup | F8: Rep | F9: Set
-      </div>
+        <div style={{ position: 'fixed', bottom: 10, right: 10, fontSize: 10, color: 'rgba(0,0,0,0.3)', pointerEvents: 'none', zIndex: 1000 }}>
+          F1: Dash | F2: Bill | List | F3: Inv | F4: Buy | F5: Cust | F6: Doc | F7: Sup | F8: Rep | F9: Set
+        </div>
     </ToastContext.Provider>
   );
 }

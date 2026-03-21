@@ -62,15 +62,16 @@ db.exec(`
     FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
   );
 
-  CREATE TABLE IF NOT EXISTS customers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    phone TEXT DEFAULT '',
-    address TEXT DEFAULT '',
-    credit_balance REAL DEFAULT 0,
-    created_at TEXT DEFAULT (datetime('now','localtime')),
-    updated_at TEXT DEFAULT (datetime('now','localtime'))
-  );
+    CREATE TABLE IF NOT EXISTS customers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      phone TEXT DEFAULT '',
+      address TEXT DEFAULT '',
+      credit_balance REAL DEFAULT 0,
+      last_payment_mode TEXT DEFAULT 'Cash',
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    );
 
   CREATE TABLE IF NOT EXISTS doctors (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,6 +165,13 @@ const defaults = {
 };
 for (const [key, value] of Object.entries(defaults)) {
   insertSetting.run(key, value);
+}
+
+// Migration: Add last_payment_mode to customers if not exists
+try {
+  db.prepare("ALTER TABLE customers ADD COLUMN last_payment_mode TEXT DEFAULT 'Cash'").run();
+} catch (e) {
+  // Column already exists or table doesn't exist yet
 }
 
 module.exports = db;

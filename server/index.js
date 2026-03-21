@@ -1,10 +1,15 @@
 const express = require('express');
 const cors = require('cors');
 const db = require('./db');
+const { initWhatsApp } = require('./whatsapp');
+const { encrypt, decrypt, encryptionTrace, generateHMAC, verifyHMAC } = require('./encryption');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' })); // Increased limit for PDF base64
+
+// Initialize WhatsApp
+initWhatsApp(app);
 
 // ============ SETTINGS ============
 app.get('/api/settings', (req, res) => {
@@ -175,37 +180,69 @@ app.delete('/api/batches/:id', (req, res) => {
 });
 
 // ============ CUSTOMERS ============
+// Helper: decrypt a customer row's sensitive fields before sending to frontend
+  function decryptCustomer(c) {
+    if (!c) return c;
+    return {
+      ...c,
+      phone:   decrypt(c.phone),
+      address: decrypt(c.address),
+    };
+  }
+
+  // Customers are stored with encrypted phone/address.
+  // When invoices join customers, customer_phone may be encrypted and must be decrypted
+  // before sending to the UI (needed for WhatsApp sending).
+  function decryptInvoiceCustomerFields(inv) {
+    if (!inv) return inv;
+    const next = { ...inv };
+    if (typeof next.customer_phone === 'string') {
+      next.customer_phone = decrypt(next.customer_phone);
+    }
+    return next;
+  }
+
 app.get('/api/customers', (req, res) => {
   const { search } = req.query;
-  let query = 'SELECT * FROM customers';
-  const params = [];
-  if (search) { query += ' WHERE name LIKE ? OR phone LIKE ?'; params.push(`%${search}%`, `%${search}%`); }
-  query += ' ORDER BY name';
-  res.json(db.prepare(query).all(...params));
+  // Fetch all, decrypt, then filter (phone is encrypted so SQL LIKE won't work on it)
+  let query = 'SELECT * FROM customers ORDER BY name';
+  let rows = db.prepare(query).all().map(decryptCustomer);
+  if (search) {
+    const s = search.toLowerCase();
+    rows = rows.filter(r =>
+      r.name.toLowerCase().includes(s) ||
+      r.phone.toLowerCase().includes(s)
+    );
+  }
+  res.json(rows);
 });
 
 app.get('/api/customers/:id', (req, res) => {
   const c = db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id);
   if (!c) return res.status(404).json({ error: 'Not found' });
   const invoices = db.prepare('SELECT * FROM invoices WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50').all(req.params.id);
-  res.json({ ...c, invoices });
+  res.json({ ...decryptCustomer(c), invoices });
 });
 
 app.post('/api/customers', (req, res) => {
-  const { name, phone, address } = req.body;
+  const { name, phone, address, credit_balance, last_payment_mode } = req.body;
   if (!name) return res.status(400).json({ error: 'Name is required' });
   try {
-    const result = db.prepare('INSERT INTO customers (name, phone, address) VALUES (?, ?, ?)').run(name, phone || '', address || '');
-    res.json({ id: result.lastInsertRowid, name, phone, address, credit_balance: 0 });
+    const encPhone   = encrypt(phone || '');
+    const encAddress = encrypt(address || '');
+    const result = db.prepare('INSERT INTO customers (name, phone, address, credit_balance, last_payment_mode) VALUES (?, ?, ?, ?, ?)').run(name, encPhone, encAddress, credit_balance || 0, last_payment_mode || 'Cash');
+    res.json({ id: result.lastInsertRowid, name, phone: phone || '', address: address || '', credit_balance: credit_balance || 0, last_payment_mode: last_payment_mode || 'Cash' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 app.put('/api/customers/:id', (req, res) => {
-  const { name, phone, address } = req.body;
+  const { name, phone, address, credit_balance, last_payment_mode } = req.body;
   try {
-    db.prepare(`UPDATE customers SET name=?, phone=?, address=?, updated_at=datetime('now','localtime') WHERE id=?`).run(name, phone || '', address || '', req.params.id);
+    const encPhone   = encrypt(phone || '');
+    const encAddress = encrypt(address || '');
+    db.prepare(`UPDATE customers SET name=?, phone=?, address=?, credit_balance=?, last_payment_mode=?, updated_at=datetime('now','localtime') WHERE id=?`).run(name, encPhone, encAddress, credit_balance || 0, last_payment_mode || 'Cash', req.params.id);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -339,14 +376,15 @@ app.get('/api/invoices', (req, res) => {
   res.json(db.prepare(query).all(...params));
 });
 
-app.get('/api/invoices/:id', (req, res) => {
-  const inv = db.prepare(`SELECT i.*, c.name as customer_name, c.phone as customer_phone, d.name as doctor_name, d.hospital as doctor_hospital
-    FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id LEFT JOIN doctors d ON i.doctor_id = d.id WHERE i.id = ?`).get(req.params.id);
-  if (!inv) return res.status(404).json({ error: 'Not found' });
-  const items = db.prepare(`SELECT ii.*, m.brand_name, m.company_name, m.unit_category, b.batch_number, b.expiry_date
-    FROM invoice_items ii JOIN medicines m ON ii.medicine_id = m.id JOIN batches b ON ii.batch_id = b.id WHERE ii.invoice_id = ?`).all(req.params.id);
-  res.json({ ...inv, items });
-});
+  app.get('/api/invoices/:id', (req, res) => {
+      const invRaw = db.prepare(`SELECT i.*, c.name as customer_name, c.phone as customer_phone, d.name as doctor_name, d.hospital as doctor_hospital
+        FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id LEFT JOIN doctors d ON i.doctor_id = d.id WHERE i.id = ?`).get(req.params.id);
+      if (!invRaw) return res.status(404).json({ error: 'Not found' });
+      const items = db.prepare(`SELECT ii.*, m.brand_name, m.company_name, m.unit_category, b.batch_number, b.expiry_date, b.mfg_date
+        FROM invoice_items ii JOIN medicines m ON ii.medicine_id = m.id JOIN batches b ON ii.batch_id = b.id WHERE ii.invoice_id = ?`).all(req.params.id);
+      const inv = decryptInvoiceCustomerFields(invRaw);
+      res.json({ ...inv, items });
+    });
 
 // Generate next invoice number
 function getNextInvoiceNumber() {
@@ -358,73 +396,78 @@ function getNextInvoiceNumber() {
   return `${prefix}${String(num).padStart(4, '0')}`;
 }
 
-app.post('/api/invoices', (req, res) => {
-  const { customer_id, doctor_id, items, payment_mode, discount_amount, notes, amount_paid } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: 'No items' });
+  app.post('/api/invoices', (req, res) => {
+    const { customer_id, doctor_id, items, payment_mode, discount_amount, notes, amount_paid, is_gst_enabled } = req.body;
+    if (!items || !items.length) return res.status(400).json({ error: 'No items' });
+  
+    const txn = db.transaction(() => {
+      const invoice_number = getNextInvoiceNumber();
+      let subtotal = 0;
+      let gst_total = 0;
+  
+      // 1. Validate stock and calculate authoritative totals
+      const processedItems = items.map(item => {
+        const batch = db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
+        if (!batch) throw new Error(`Batch ${item.batch_id} not found`);
+        if (batch.quantity < item.quantity) {
+          throw new Error(`Insufficient stock for batch ${item.batch_number}. Available: ${batch.quantity}, Requested: ${item.quantity}`);
+        }
 
-  const txn = db.transaction(() => {
-    const invoice_number = getNextInvoiceNumber();
-    let subtotal = 0;
-    let gst_amount = 0;
+        const price = item.unit_price || batch.selling_rate;
+        const disc = item.discount_percent || 0;
+        const lineTotal = item.quantity * price * (1 - disc / 100);
+        
+        // Use 0 if GST is explicitly disabled for the invoice
+        const gstPct = (is_gst_enabled !== false) ? (item.gst_percent !== undefined ? item.gst_percent : 12) : 0;
+        const lineGst = (lineTotal * gstPct) / (100 + gstPct);
+        
+        subtotal += (lineTotal - lineGst);
+        gst_total += lineGst;
 
-    // Validate stock first
-    for (const item of items) {
-      const batch = db.prepare('SELECT quantity FROM batches WHERE id = ?').get(item.batch_id);
-      if (!batch || batch.quantity < item.quantity) {
-        throw new Error(`Insufficient stock for batch ${item.batch_id}. Available: ${batch ? batch.quantity : 0}, Requested: ${item.quantity}`);
+        return { ...item, price, mrp: batch.mrp, gstPct, lineGst, lineTotal };
+      });
+  
+      const total_amount = Math.round((subtotal + gst_total - (discount_amount || 0)) * 100) / 100;
+      const paid = amount_paid !== undefined ? amount_paid : (payment_mode === 'Udhaari' ? 0 : total_amount);
+      const credit = Math.max(0, total_amount - paid);
+  
+      const invResult = db.prepare(
+        `INSERT INTO invoices (invoice_number, customer_id, doctor_id, subtotal, discount_amount, gst_amount, total_amount, payment_mode, amount_paid, credit_amount, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(invoice_number, customer_id || null, doctor_id || null, subtotal, discount_amount || 0, gst_total, total_amount, payment_mode || 'Cash', paid, credit, notes || '');
+  
+      const invoiceId = invResult.lastInsertRowid;
+  
+      // 2. Insert items and reduce stock
+      const insertItem = db.prepare(
+        `INSERT INTO invoice_items (invoice_id, medicine_id, batch_id, quantity, unit_price, mrp, discount_percent, gst_percent, gst_amount, total)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const reduceStock = db.prepare('UPDATE batches SET quantity = quantity - ? WHERE id = ?');
+  
+      for (const item of processedItems) {
+        insertItem.run(invoiceId, item.medicine_id, item.batch_id, item.quantity, item.price, item.mrp, item.discount_percent, item.gstPct, item.lineGst, item.lineTotal);
+        reduceStock.run(item.quantity, item.batch_id);
+      }
+
+
+    // Update customer credit and last payment mode
+    if (customer_id) {
+      if (credit > 0) {
+        db.prepare('UPDATE customers SET credit_balance = credit_balance + ?, last_payment_mode = ? WHERE id = ?').run(credit, payment_mode || 'Cash', customer_id);
+      } else {
+        db.prepare('UPDATE customers SET last_payment_mode = ? WHERE id = ?').run(payment_mode || 'Cash', customer_id);
       }
     }
 
-    // Calculate totals
-    for (const item of items) {
-      const batch = db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
-      const price = item.unit_price || batch.selling_rate;
-      const disc = item.discount_percent || 0;
-      const lineTotal = item.quantity * price * (1 - disc / 100);
-      const gstPct = item.gst_percent || 12;
-      const lineGst = lineTotal * gstPct / (100 + gstPct);
-      subtotal += lineTotal - lineGst;
-      gst_amount += lineGst;
-    }
+      // Return the full invoice object
+      const invRaw = db.prepare(`SELECT i.*, c.name as customer_name, c.phone as customer_phone, d.name as doctor_name, d.hospital as doctor_hospital
+        FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id LEFT JOIN doctors d ON i.doctor_id = d.id WHERE i.id = ?`).get(invoiceId);
+      const invItems = db.prepare(`SELECT ii.*, m.brand_name, m.company_name, m.unit_category, b.batch_number, b.expiry_date, b.mfg_date
+        FROM invoice_items ii JOIN medicines m ON ii.medicine_id = m.id JOIN batches b ON ii.batch_id = b.id WHERE ii.invoice_id = ?`).all(invoiceId);
 
-    const total_amount = subtotal + gst_amount - (discount_amount || 0);
-    const paid = amount_paid !== undefined ? amount_paid : total_amount;
-    const credit = total_amount - paid;
-
-    const invResult = db.prepare(
-      `INSERT INTO invoices (invoice_number, customer_id, doctor_id, subtotal, discount_amount, gst_amount, total_amount, payment_mode, amount_paid, credit_amount, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(invoice_number, customer_id || null, doctor_id || null, subtotal, discount_amount || 0, gst_amount, total_amount, payment_mode || 'Cash', paid, credit, notes || '');
-
-    const invoiceId = invResult.lastInsertRowid;
-
-    // Insert items and reduce stock
-    const insertItem = db.prepare(
-      `INSERT INTO invoice_items (invoice_id, medicine_id, batch_id, quantity, unit_price, mrp, discount_percent, gst_percent, gst_amount, total)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    const reduceStock = db.prepare('UPDATE batches SET quantity = quantity - ? WHERE id = ? AND quantity >= ?');
-
-    for (const item of items) {
-      const batch = db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
-      const price = item.unit_price || batch.selling_rate;
-      const disc = item.discount_percent || 0;
-      const gstPct = item.gst_percent || 12;
-      const lineTotal = item.quantity * price * (1 - disc / 100);
-      const lineGst = lineTotal * gstPct / (100 + gstPct);
-      
-      insertItem.run(invoiceId, item.medicine_id, item.batch_id, item.quantity, price, batch.mrp, disc, gstPct, lineGst, lineTotal);
-      
-      const stockResult = reduceStock.run(item.quantity, item.batch_id, item.quantity);
-      if (stockResult.changes === 0) throw new Error('Stock became insufficient during transaction');
-    }
-
-    // Update customer credit if udhaari
-    if (credit > 0 && customer_id) {
-      db.prepare('UPDATE customers SET credit_balance = credit_balance + ? WHERE id = ?').run(credit, customer_id);
-    }
-
-    return { id: invoiceId, invoice_number, total_amount, credit_amount: credit };
+      const inv = decryptInvoiceCustomerFields(invRaw);
+      return { ...inv, items: invItems };
   });
 
   try {
@@ -630,6 +673,7 @@ app.get('/api/reports/sales', (req, res) => {
   if (group_by === 'month') dateGroup = "strftime('%Y-%m', created_at)";
   
   let query = `SELECT ${dateGroup} as period, SUM(total_amount) as total, COUNT(*) as count,
+    SUM(gst_amount) as gst,
     SUM(CASE WHEN payment_mode='Cash' THEN total_amount ELSE 0 END) as cash,
     SUM(CASE WHEN payment_mode='UPI' THEN total_amount ELSE 0 END) as upi,
     SUM(credit_amount) as credit
@@ -686,6 +730,46 @@ app.get('/api/reports/daily-chart', (req, res) => {
   res.json(rows);
 });
 
+// ============ ENCRYPTION DEMO (ISE Activity — Data Encryption Course) ============
+// This endpoint demonstrates live AES-256-CBC encryption as implemented in this app.
+// It shows plaintext vs ciphertext, IV, key details, HMAC and decryption verification.
+app.post('/api/encryption-demo', (req, res) => {
+  const { plaintext } = req.body;
+  if (!plaintext) return res.status(400).json({ error: 'plaintext is required' });
+  const trace = encryptionTrace(plaintext);
+  res.json(trace);
+});
+
+// Show raw DB value vs decrypted value for a customer (for demo / presentation)
+app.get('/api/encryption-demo/customer/:id', (req, res) => {
+  const raw = db.prepare('SELECT id, name, phone, address FROM customers WHERE id = ?').get(req.params.id);
+  if (!raw) return res.status(404).json({ error: 'Customer not found' });
+  const decrypted = decryptCustomer(raw);
+  const phoneHmac = generateHMAC(raw.phone);
+  res.json({
+    demonstration: 'AES-256-CBC Encryption in Action',
+    customer_id: raw.id,
+    name: raw.name,
+    phone: {
+      raw_in_database:  raw.phone,
+      decrypted_value:  decrypted.phone,
+      hmac_signature:   phoneHmac,
+      is_encrypted:     raw.phone.includes(':'),
+    },
+    address: {
+      raw_in_database:  raw.address,
+      decrypted_value:  decrypted.address,
+      is_encrypted:     raw.address.includes(':'),
+    },
+    security_proof: {
+      what_attacker_sees:   raw.phone,
+      what_application_shows: decrypted.phone,
+      algorithm: 'AES-256-CBC',
+      key_length: '256-bit',
+    }
+  });
+});
+
 // Error Handler Middleware
 app.use((err, req, res, next) => {
   console.error(err.stack);
@@ -695,6 +779,14 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Shree Samarth Medical API running on port ${PORT}`);
+});
+
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.log(`Port ${PORT} is already in use. Assuming server is already running.`);
+  } else {
+    console.error('Server error:', e);
+  }
 });

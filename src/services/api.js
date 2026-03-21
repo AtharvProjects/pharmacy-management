@@ -67,9 +67,10 @@ export const api = {
     return request(`/invoices?${q}`);
   },
   getInvoice: (id) => request(`/invoices/${id}`),
-  createInvoice: (data) => request('/invoices', { method: 'POST', body: JSON.stringify(data) }),
+    createInvoice: (data) => request('/invoices', { method: 'POST', body: JSON.stringify(data) }),
+    deleteInvoice: (id) => request(`/invoices/${id}`, { method: 'DELETE' }),
 
-  // Purchases
+    // Purchases
   getPurchases: () => request('/purchases'),
   getPurchase: (id) => request(`/purchases/${id}`),
   createPurchase: (data) => request('/purchases', { method: 'POST', body: JSON.stringify(data) }),
@@ -86,10 +87,16 @@ export const api = {
     const q = new URLSearchParams(params).toString();
     return request(`/reports/profit?${q}`);
   },
-  getOutstandingReport: () => request('/reports/outstanding'),
-  getDailyChart: () => request('/reports/daily-chart'),
+    getOutstandingReport: () => request('/reports/outstanding'),
+    getDailyChart: () => request('/reports/daily-chart'),
 
-  // Generic
+    // WhatsApp
+    getWhatsAppStatus: () => request('/whatsapp/status'),
+    sendWhatsAppPdf: (data) => request('/whatsapp/send-pdf', { method: 'POST', body: JSON.stringify(data) }),
+    logoutWhatsApp: () => request('/whatsapp/logout', { method: 'POST' }),
+
+    // Generic
+
   get: (url, params) => {
     const q = params ? `?${new URLSearchParams(params).toString()}` : '';
     return request(`${url}${q}`);

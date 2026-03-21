@@ -31,17 +31,17 @@ export default function Dashboard() {
         <div className="glass-card stat-green">
           <div className="card-title">Cash</div>
           <div className="card-value small">{fmt(data.today.cash)}</div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--text-muted)' }}><Banknote size={14}/> Cash sales today</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--text-muted)' }}><Banknote size={14} fill="var(--accent-mint)" fillOpacity={0.2}/> Cash sales today</div>
         </div>
         <div className="glass-card stat-purple">
           <div className="card-title">UPI</div>
           <div className="card-value small">{fmt(data.today.upi)}</div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--text-muted)' }}><CreditCard size={14}/> Digital payments</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--text-muted)' }}><CreditCard size={14} fill="var(--accent-lavender)" fillOpacity={0.2}/> Digital payments</div>
         </div>
         <div className="glass-card stat-peach">
           <div className="card-title">Credit (Udhaari)</div>
           <div className="card-value small">{fmt(data.today.credit)}</div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--text-muted)' }}><Clock size={14}/> Pending</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--text-muted)' }}><Clock size={14} fill="var(--accent-peach)" fillOpacity={0.2}/> Pending</div>
         </div>
       </div>
 
@@ -66,11 +66,34 @@ export default function Dashboard() {
         <div style={{ height: 220, marginTop: 12 }}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={chartData}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.05)" />
-              <XAxis dataKey="date" tick={{ fontSize: 11 }} tickFormatter={d => new Date(d + 'T00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} />
-              <YAxis tick={{ fontSize: 11 }} tickFormatter={v => '₹' + (v/1000).toFixed(0) + 'k'} />
-              <Tooltip formatter={v => fmt(v)} labelFormatter={d => new Date(d + 'T00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })} />
-              <Bar dataKey="total" fill="#A7C7E7" radius={[6, 6, 0, 0]} />
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.05)" vertical={false} />
+              <XAxis 
+                dataKey="date" 
+                tick={{ fontSize: 11, fontWeight: 600, fill: 'var(--text-muted)' }} 
+                tickFormatter={d => new Date(d + 'T00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
+                axisLine={false}
+                tickLine={false}
+              />
+              <YAxis 
+                tick={{ fontSize: 11, fontWeight: 600, fill: 'var(--text-muted)' }} 
+                tickFormatter={v => '₹' + (v/1000).toFixed(0) + 'k'} 
+                axisLine={false}
+                tickLine={false}
+              />
+              <Tooltip 
+                contentStyle={{ 
+                  background: 'rgba(255,255,255,0.8)', 
+                  backdropFilter: 'blur(10px)', 
+                  borderRadius: '12px', 
+                  border: '1px solid var(--border-glass)',
+                  boxShadow: 'var(--shadow-md)',
+                  fontSize: '12px',
+                  fontWeight: '600'
+                }}
+                formatter={v => fmt(v)} 
+                labelFormatter={d => new Date(d + 'T00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })} 
+              />
+              <Bar dataKey="total" fill="var(--accent-blue)" radius={[8, 8, 0, 0]} barSize={32} />
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -80,7 +103,7 @@ export default function Dashboard() {
         {/* Low Stock */}
         <div className="glass-card">
           <div className="flex items-center gap-2 mb-4">
-            <AlertTriangle size={16} style={{ color: '#E8A87C' }} />
+            <AlertTriangle size={18} fill="var(--accent-peach)" fillOpacity={0.2} style={{ color: 'var(--accent-peach)' }} />
             <span className="section-title" style={{ margin: 0 }}>Low Stock Alert</span>
           </div>
           {data.lowStock.length === 0 ? (
@@ -104,7 +127,7 @@ export default function Dashboard() {
         {/* Expiry Alert */}
         <div className="glass-card">
           <div className="flex items-center gap-2 mb-4">
-            <AlertTriangle size={16} style={{ color: '#F4C2C2' }} />
+            <AlertTriangle size={18} fill="var(--accent-rose)" fillOpacity={0.2} style={{ color: 'var(--accent-rose)' }} />
             <span className="section-title" style={{ margin: 0 }}>Expiry Alert</span>
           </div>
           {data.expiring.length === 0 ? (
@@ -134,7 +157,7 @@ export default function Dashboard() {
         {/* Fast Moving */}
         <div className="glass-card">
           <div className="flex items-center gap-2 mb-4">
-            <TrendingUp size={16} style={{ color: '#B7E4C7' }} />
+            <TrendingUp size={18} fill="var(--accent-mint)" fillOpacity={0.2} style={{ color: 'var(--accent-mint)' }} />
             <span className="section-title" style={{ margin: 0 }}>Fast Moving Medicines</span>
           </div>
           {data.fastMoving.length === 0 ? (

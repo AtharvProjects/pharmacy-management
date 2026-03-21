@@ -18,10 +18,17 @@ export default function Header({ activePage }) {
   const [invoiceCount, setInvoiceCount] = useState(0);
 
   useEffect(() => {
-    api.getDashboard().then(d => {
-      setTodaySales(d.today.total);
-      setInvoiceCount(d.today.count);
-    }).catch(() => {});
+    const fetchStats = () => {
+      api.getDashboard().then(d => {
+        setTodaySales(d.today.total);
+        setInvoiceCount(d.today.count);
+      }).catch(() => {});
+    };
+
+    fetchStats();
+    
+    window.addEventListener('invoice-saved', fetchStats);
+    return () => window.removeEventListener('invoice-saved', fetchStats);
   }, [activePage]);
 
   const today = new Date().toLocaleDateString('en-IN', {

@@ -10,7 +10,7 @@ import {
   ChevronRight, LayoutDashboard, History, Filter, Phone
 } from 'lucide-react';
 import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import autoTable from 'jspdf-autotable';
 
 export default function Reports() {
   const [activeTab, setActiveTab] = useState('sales');
@@ -55,49 +55,148 @@ export default function Reports() {
   };
 
   const salesSummary = useMemo(() => {
-    if (!data.sales.length) return { total: 0, cash: 0, upi: 0, credit: 0, count: 0 };
+    if (!data.sales.length) return { total: 0, cash: 0, upi: 0, credit: 0, gst: 0, count: 0 };
     return data.sales.reduce((acc, curr) => ({
       total: acc.total + curr.total,
       cash: acc.cash + curr.cash,
       upi: acc.upi + curr.upi,
       credit: acc.credit + curr.credit,
+      gst: acc.gst + curr.gst,
       count: acc.count + curr.count
-    }), { total: 0, cash: 0, upi: 0, credit: 0, count: 0 });
+    }), { total: 0, cash: 0, upi: 0, credit: 0, gst: 0, count: 0 });
   }, [data.sales]);
 
-  const exportPDF = () => {
-    const doc = new jsPDF();
-    doc.setFontSize(22);
-    doc.text('Shree Samarth Medical', 14, 20);
-    doc.setFontSize(11);
-    doc.text(`${activeTab.toUpperCase()} REPORT | ${dateRange.from} TO ${dateRange.to}`, 14, 28);
+    const exportPDF = () => {
+    const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const margin = 14;
+    const primaryColor = [30, 58, 95];
+    const accentColor = [167, 199, 231];
+    const textColor = [50, 50, 50];
+
+    // --- Header ---
+    doc.setFillColor(...accentColor);
+    doc.rect(margin, margin, pageWidth - (margin * 2), 20, 'F');
     
+    doc.setTextColor(...primaryColor);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(18);
+    doc.text('Shree Samarth Medical', pageWidth / 2, 24, { align: 'center' });
+    
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(...textColor);
+    doc.text(`${activeTab.toUpperCase()} REPORT | PERIOD: ${dateRange.from} TO ${dateRange.to}`, pageWidth / 2, 30, { align: 'center' });
+
+    let y = 45;
+
+    // --- Summary Stats Section ---
+    if (activeTab === 'sales') {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.text('Performance Summary', margin, y);
+      y += 6;
+      
+      const stats = [
+        { label: 'Total Revenue', value: fmt(salesSummary.total) },
+        { label: 'GST Collected', value: fmt(salesSummary.gst) },
+        { label: 'Cash Collection', value: fmt(salesSummary.cash) },
+        { label: 'UPI Collection', value: fmt(salesSummary.upi) },
+        { label: 'Credit Issued', value: fmt(salesSummary.credit) },
+        { label: 'Total Bills', value: `${salesSummary.count} Invoices` }
+      ];
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      stats.forEach((stat, i) => {
+        const xPos = margin + (i % 2 === 0 ? 0 : 80);
+        doc.text(`${stat.label}: ${stat.value}`, xPos, y);
+        if (i % 2 !== 0) y += 5;
+      });
+      y += 10;
+    }
+
     const tableOptions = {
-      startY: 40,
-      headStyles: { fillColor: [45, 55, 72] },
-      alternateRowStyles: { fillColor: [245, 247, 250] }
+      startY: y,
+      headStyles: { fillColor: primaryColor, textColor: [255, 255, 255], fontSize: 9 },
+      bodyStyles: { fontSize: 8, textColor: textColor },
+      alternateRowStyles: { fillColor: [245, 247, 250] },
+      margin: { left: margin, right: margin }
     };
 
     if (activeTab === 'sales') {
-      doc.autoTable({
+      autoTable(doc, {
         ...tableOptions,
-        head: [['Date', 'Total Revenue', 'Cash', 'UPI', 'Credit', 'Bills']],
-        body: data.sales.map(r => [r.period, `Rs. ${r.total.toFixed(2)}`, `Rs. ${r.cash.toFixed(2)}`, `Rs. ${r.upi.toFixed(2)}`, `Rs. ${r.credit.toFixed(2)}`, r.count]),
+        head: [['Date', 'Bills', 'GST', 'Cash', 'UPI', 'Credit', 'Total Revenue']],
+        body: data.sales.map(r => [
+          r.period, 
+          r.count, 
+          (r.gst || 0).toFixed(2), 
+          (r.cash || 0).toFixed(2), 
+          (r.upi || 0).toFixed(2), 
+          (r.credit || 0).toFixed(2), 
+          (r.total || 0).toFixed(2)
+        ]),
       });
     } else if (activeTab === 'expiry') {
-      doc.autoTable({
+      autoTable(doc, {
         ...tableOptions,
-        head: [['Medicine', 'Batch', 'Expiry Date', 'Available Qty']],
-        body: data.expiry.map(r => [r.brand_name, r.batch_number, r.expiry_date, r.quantity]),
+        head: [['Medicine Name', 'Company', 'Batch', 'Expiry Date', 'Qty Left']],
+        body: data.expiry.map(r => [
+          r.brand_name || '-', 
+          r.company_name || '-', 
+          r.batch_number || '-', 
+          r.expiry_date || '-', 
+          r.quantity || 0
+        ]),
       });
     } else if (activeTab === 'outstanding') {
-      doc.autoTable({
+      autoTable(doc, {
         ...tableOptions,
-        head: [['Customer', 'Phone', 'Pending Amount', 'Invoices']],
-        body: data.outstanding.map(r => [r.name, r.phone, `Rs. ${r.credit_balance.toFixed(2)}`, r.credit_invoices]),
+        head: [['Customer Name', 'Phone Number', 'Invoices', 'Pending Balance']],
+        body: data.outstanding.map(r => [
+          r.name || '-', 
+          r.phone || '-', 
+          r.credit_invoices || 0, 
+          (r.credit_balance || 0).toFixed(2)
+        ]),
       });
     }
-    doc.save(`Samarth_Medical_${activeTab}_Report.pdf`);
+
+    // --- Footer ---
+    const pageCount = doc.internal.getNumberOfPages();
+    for (let i = 1; i <= pageCount; i++) {
+      doc.setPage(i);
+      doc.setFontSize(8);
+      doc.setTextColor(150);
+      doc.text(`Generated on: ${new Date().toLocaleString()}`, margin, doc.internal.pageSize.getHeight() - 10);
+      doc.text(`Page ${i} of ${pageCount}`, pageWidth - margin, doc.internal.pageSize.getHeight() - 10, { align: 'right' });
+    }
+
+
+    if (window.require) {
+      try {
+        const fs = window.require('fs');
+        const path = window.require('path');
+        const os = window.require('os');
+        const { shell } = window.require('electron');
+        
+        const homeDir = os.homedir();
+        const downloadsPath = path.join(homeDir, 'Downloads');
+        const fileName = `Samarth_Medical_${activeTab}_Report.pdf`;
+        const filePath = path.join(downloadsPath, fileName);
+        
+        const pdfOutput = doc.output('arraybuffer');
+        fs.writeFileSync(filePath, Buffer.from(pdfOutput));
+        
+        shell.showItemInFolder(filePath);
+      } catch (e) {
+        console.error('Electron save error', e);
+        doc.save(`Samarth_Medical_${activeTab}_Report.pdf`);
+      }
+    } else {
+      doc.save(`Samarth_Medical_${activeTab}_Report.pdf`);
+    }
   };
 
   const fmt = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
@@ -162,28 +261,26 @@ export default function Reports() {
           {/* --- REVENUE VIEW --- */}
           {activeTab === 'sales' && (
             <>
-              <div className="report-summary-grid">
-                <div className="glass-card stat-card stat-blue">
-                  <span className="label">Gross Revenue</span>
-                  <span className="value">{fmt(salesSummary.total)}</span>
-                  <span className="trend trend-up">+12% vs last month</span>
+                <div className="report-summary-grid">
+                  <div className="glass-card stat-card stat-blue">
+                    <span className="label">Gross Revenue</span>
+                    <span className="value">{fmt(salesSummary.total)}</span>
+                    <span className="trend trend-up">Incl. GST {fmt(salesSummary.gst)}</span>
+                  </div>
+                  <div className="glass-card stat-card stat-green">
+                    <span className="label">Cash Collected</span>
+                    <span className="value">{fmt(salesSummary.cash)}</span>
+                  </div>
+                  <div className="glass-card stat-card stat-purple">
+                    <span className="label">Digital (UPI)</span>
+                    <span className="value">{fmt(salesSummary.upi)}</span>
+                  </div>
+                  <div className="glass-card stat-card stat-rose">
+                    <span className="label">Credit Issued</span>
+                    <span className="value">{fmt(salesSummary.credit)}</span>
+                  </div>
                 </div>
-                <div className="glass-card stat-card stat-green">
-                  <span className="label">Cash Collected</span>
-                  <span className="value">{fmt(salesSummary.cash)}</span>
-                  <span className="trend trend-up">+5% growth</span>
-                </div>
-                <div className="glass-card stat-card stat-purple">
-                  <span className="label">UPI Payments</span>
-                  <span className="value">{fmt(salesSummary.upi)}</span>
-                  <span className="trend trend-up">+22% growth</span>
-                </div>
-                <div className="glass-card stat-card stat-rose">
-                  <span className="label">Credit Issued</span>
-                  <span className="value">{fmt(salesSummary.credit)}</span>
-                  <span className="trend trend-down">-3% reduction</span>
-                </div>
-              </div>
+
 
               <div className="reports-grid">
                 <div className="glass-card" style={{ padding: 24 }}>
@@ -249,33 +346,36 @@ export default function Reports() {
                 </div>
               </div>
 
-              <div className="glass-card">
-                <div className="section-title" style={{ padding: '10px 20px 0' }}>Daily Sales Breakdown</div>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th style={{ paddingLeft: 24 }}>Date</th>
-                      <th>Bills</th>
-                      <th className="text-right">Cash</th>
-                      <th className="text-right">UPI</th>
-                      <th className="text-right">Credit</th>
-                      <th className="text-right" style={{ paddingRight: 24 }}>Total Amount</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.sales.slice().reverse().map((row, i) => (
-                      <tr key={i}>
-                        <td style={{ paddingLeft: 24, fontWeight: 600 }}>{row.period}</td>
-                        <td><span className="badge badge-blue">{row.count} Invoices</span></td>
-                        <td className="text-right">{fmt(row.cash)}</td>
-                        <td className="text-right">{fmt(row.upi)}</td>
-                        <td className="text-right">{fmt(row.credit)}</td>
-                        <td className="text-right" style={{ paddingRight: 24, fontWeight: 700, color: 'var(--text-primary)' }}>{fmt(row.total)}</td>
+                <div className="glass-card">
+                  <div className="section-title" style={{ padding: '10px 20px 0' }}>Daily Sales Breakdown</div>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th style={{ paddingLeft: 24 }}>Date</th>
+                        <th>Bills</th>
+                        <th className="text-right">GST Collected</th>
+                        <th className="text-right">Cash</th>
+                        <th className="text-right">UPI</th>
+                        <th className="text-right">Credit</th>
+                        <th className="text-right" style={{ paddingRight: 24 }}>Total Amount</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {data.sales.slice().reverse().map((row, i) => (
+                        <tr key={i}>
+                          <td style={{ paddingLeft: 24, fontWeight: 600 }}>{row.period}</td>
+                          <td><span className="badge badge-blue">{row.count} Invoices</span></td>
+                          <td className="text-right">{fmt(row.gst)}</td>
+                          <td className="text-right">{fmt(row.cash)}</td>
+                          <td className="text-right">{fmt(row.upi)}</td>
+                          <td className="text-right">{fmt(row.credit)}</td>
+                          <td className="text-right" style={{ paddingRight: 24, fontWeight: 700, color: 'var(--text-primary)' }}>{fmt(row.total)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
             </>
           )}
 
